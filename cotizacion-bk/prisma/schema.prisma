@@ -1,0 +1,248 @@
+// Prisma schema — Sistema de cotizaciones HidroGonza
+// Docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Usuario (por ahora 1 admin; tabla queda para crecer)
+// ---------------------------------------------------------------------------
+model Usuario {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  nombre       String
+  rol          Rol      @default(ADMIN)
+  activo       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  cotizaciones Cotizacion[]
+  auditLogs    AuditLog[]
+}
+
+enum Rol {
+  ADMIN
+  VENDEDOR
+}
+
+// ---------------------------------------------------------------------------
+// Configuracion de la empresa emisora (la del tio)
+// ---------------------------------------------------------------------------
+model EmpresaConfig {
+  id              String   @id @default(uuid())
+  nombre          String
+  nit             String?
+  logoUrl         String?
+  direccion       String?
+  telefono        String?
+  email           String?
+  ciudad          String?
+  // IVA por defecto en porcentaje (ej 19.00)
+  ivaDefault      Decimal  @default(19) @db.Decimal(5, 2)
+  // Prefijo y consecutivo para numeracion de cotizaciones (ej COT-0001)
+  prefijoCotizacion String @default("COT")
+  consecutivo     Int      @default(0)
+  // Moneda ISO (COP, USD)
+  moneda          String   @default("COP")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Catalogo: categorias y productos
+// ---------------------------------------------------------------------------
+model Categoria {
+  id          String     @id @default(uuid())
+  nombre      String     @unique
+  descripcion String?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  productos   Producto[]
+}
+
+model Producto {
+  id             String   @id @default(uuid())
+  codigo         String   @unique
+  nombre         String
+  descripcion    String?
+  categoriaId    String?
+  categoria      Categoria? @relation(fields: [categoriaId], references: [id], onDelete: SetNull)
+  precioUnitario Decimal  @db.Decimal(14, 2)
+  // Unidad de medida: metro, unidad, pulgada, etc.
+  unidad         String   @default("unidad")
+  // IVA propio del producto en porcentaje; si null usa el default de empresa
+  iva            Decimal? @db.Decimal(5, 2)
+  activo         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  items          CotizacionItem[]
+
+  @@index([categoriaId])
+  @@index([nombre])
+}
+
+// ---------------------------------------------------------------------------
+// Clientes (a quien se cotiza)
+// ---------------------------------------------------------------------------
+model Cliente {
+  id        String   @id @default(uuid())
+  empresa   String
+  nit       String?
+  contacto  String?
+  email     String?
+  telefono  String?
+  direccion String?
+  ciudad    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  cotizaciones Cotizacion[]
+
+  @@index([empresa])
+}
+
+// ---------------------------------------------------------------------------
+// Cotizaciones
+// ---------------------------------------------------------------------------
+model Cotizacion {
+  id          String           @id @default(uuid())
+  // Numero legible consecutivo (ej COT-0001)
+  numero      String           @unique
+  clienteId   String
+  cliente     Cliente          @relation(fields: [clienteId], references: [id])
+  usuarioId   String?
+  usuario     Usuario?         @relation(fields: [usuarioId], references: [id], onDelete: SetNull)
+  plantillaId String?
+  plantilla   Plantilla?       @relation(fields: [plantillaId], references: [id], onDelete: SetNull)
+
+  fecha       DateTime         @default(now())
+  validezDias Int              @default(15)
+  estado      EstadoCotizacion @default(BORRADOR)
+  notas       String?
+
+  // Totales calculados (snapshot al guardar)
+  subtotal      Decimal @default(0) @db.Decimal(14, 2)
+  descuentoTotal Decimal @default(0) @db.Decimal(14, 2)
+  ivaTotal      Decimal @default(0) @db.Decimal(14, 2)
+  total         Decimal @default(0) @db.Decimal(14, 2)
+
+  items       CotizacionItem[]
+  descuentos  CotizacionDescuento[]
+  auditLogs   AuditLog[]
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([clienteId])
+  @@index([estado])
+}
+
+enum EstadoCotizacion {
+  BORRADOR
+  ENVIADA
+  APROBADA
+  RECHAZADA
+  VENCIDA
+}
+
+// Item de cotizacion. Guarda SNAPSHOT del producto para no alterar
+// cotizaciones historicas si el producto cambia luego.
+model CotizacionItem {
+  id            String     @id @default(uuid())
+  cotizacionId  String
+  cotizacion    Cotizacion @relation(fields: [cotizacionId], references: [id], onDelete: Cascade)
+  productoId    String?
+  producto      Producto?  @relation(fields: [productoId], references: [id], onDelete: SetNull)
+
+  // Snapshots al momento de cotizar
+  codigo         String
+  nombre         String
+  descripcion    String?
+  unidad         String
+  cantidad       Decimal @db.Decimal(14, 3)
+  precioUnitario Decimal @db.Decimal(14, 2)
+  // Descuento de linea en porcentaje (0-100)
+  descuentoPct   Decimal @default(0) @db.Decimal(5, 2)
+  ivaPct         Decimal @default(0) @db.Decimal(5, 2)
+  // subtotal de la linea = cantidad * precioUnitario - descuento (sin IVA)
+  subtotal       Decimal @default(0) @db.Decimal(14, 2)
+
+  orden          Int     @default(0)
+
+  @@index([cotizacionId])
+}
+
+// Descuentos a nivel cotizacion: pueden aplicar global, por categoria,
+// o a un grupo de productos.
+model CotizacionDescuento {
+  id           String          @id @default(uuid())
+  cotizacionId String
+  cotizacion   Cotizacion      @relation(fields: [cotizacionId], references: [id], onDelete: Cascade)
+
+  tipo         TipoDescuento   // PORCENTAJE o FIJO
+  alcance      AlcanceDescuento // GLOBAL, CATEGORIA, PRODUCTOS
+  // valor: porcentaje (0-100) o monto fijo segun tipo
+  valor        Decimal         @db.Decimal(14, 2)
+  // Para alcance CATEGORIA
+  categoriaId  String?
+  // Para alcance PRODUCTOS: lista de productoIds
+  productoIds  String[]
+  descripcion  String?
+
+  createdAt    DateTime @default(now())
+
+  @@index([cotizacionId])
+}
+
+enum TipoDescuento {
+  PORCENTAJE
+  FIJO
+}
+
+enum AlcanceDescuento {
+  GLOBAL
+  CATEGORIA
+  PRODUCTOS
+}
+
+// ---------------------------------------------------------------------------
+// Plantillas PDF (configurables)
+// ---------------------------------------------------------------------------
+model Plantilla {
+  id          String   @id @default(uuid())
+  nombre      String
+  esDefault   Boolean  @default(false)
+  // config JSON: logo, colores, encabezado/pie, columnas tabla, textos
+  config      Json
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  cotizaciones Cotizacion[]
+}
+
+// ---------------------------------------------------------------------------
+// Audit log: historial de cambios por cotizacion
+// ---------------------------------------------------------------------------
+model AuditLog {
+  id           String   @id @default(uuid())
+  cotizacionId String?
+  cotizacion   Cotizacion? @relation(fields: [cotizacionId], references: [id], onDelete: Cascade)
+  usuarioId    String?
+  usuario      Usuario? @relation(fields: [usuarioId], references: [id], onDelete: SetNull)
+
+  accion       String   // CREAR, EDITAR, CAMBIAR_ESTADO, ELIMINAR, GENERAR_PDF
+  // snapshot/diff del cambio
+  detalle      Json?
+  createdAt    DateTime @default(now())
+
+  @@index([cotizacionId])
+}
